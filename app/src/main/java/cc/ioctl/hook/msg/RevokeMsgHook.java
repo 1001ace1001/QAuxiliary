@@ -121,6 +121,21 @@ public class RevokeMsgHook extends CommonConfigFunctionHook {
     private static final String KEY_KEEP_SELF_REVOKE_MSG = "RevokeMsgHook.KEY_KEEP_SELF_REVOKE_MSG";
     private static final String KEY_SHOW_SHMSGSEQ = "RevokeMsgHook.KEY_SHOW_SHMSGSEQ";
 
+    private static final String KEY_BUBBLE_OPACITY = "RevokeMsgHook.KEY_BUBBLE_OPACITY";
+
+    public int getBubbleOpacityPercent() {
+        return Math.max(0, Math.min(100, ConfigManager.getDefaultConfig().getIntOrDefault(KEY_BUBBLE_OPACITY, 50)));
+    }
+
+    public void setBubbleOpacityPercent(int percent) {
+        ConfigManager.getDefaultConfig().putInt(KEY_BUBBLE_OPACITY, Math.max(0, Math.min(100, percent)));
+    }
+
+    public static boolean usesJavaRecall() {
+        long version = HostInfo.getLongVersionCode();
+        return HostInfo.isQQ() && (version == QQVersion.QQ_9_1_55 || version == QQVersion.QQ_9_2_25);
+    }
+
     private static final byte[] EMPTY_BYTE_ARRAY = new byte[0];
 
     private RevokeMsgHook() {
@@ -204,7 +219,15 @@ public class RevokeMsgHook extends CommonConfigFunctionHook {
     public boolean initOnce() throws Exception {
         boolean isSuccess = true;
         if (QAppUtils.isQQnt()) {
-            boolean p1 = nativeInitNtKernelRecallMsgHookV1p2();
+            boolean javaRecall = usesJavaRecall();
+            boolean p1 = javaRecall || nativeInitNtKernelRecallMsgHookV1p2();
+            if (javaRecall && SyncUtils.isMainProcess()) {
+                try {
+                    RecallBubbleBinding.install(this, this::getBubbleOpacityPercent);
+                } catch (Exception | LinkageError e) {
+                    traceError(e);
+                }
+            }
             boolean p2 = initNtRecallMsgHookV2();
             isSuccess = p1 && p2;
         }
@@ -259,6 +282,26 @@ public class RevokeMsgHook extends CommonConfigFunctionHook {
         Method onMsfPushMethod = ArraysKt.single(kIQQNTWrapperSessionProxy.getDeclaredMethods(), method -> {
             return "onMsfPush".equals(method.getName()) && (method.getParameterCount() == 3 || method.getParameterCount() == 2);
         });
+        if (usesJavaRecall()) {
+            HookUtils.hookBeforeIfEnabled(this, onMsfPushMethod, -51, param -> {
+                if (!(param.args[0] instanceof String) || !(param.args[1] instanceof byte[])) return;
+                NtRecallPushFilter.Result result = NtRecallPushFilter.filter((String) param.args[0], (byte[]) param.args[1],
+                        () -> RelationNTUinAndUidApi.getUidFromUin(AppRuntimeHelper.getAccount()));
+                if (result == null) return;
+                if (result.filteredPayload == null) param.setResult(null);
+                else param.args[1] = result.filteredPayload;
+                for (NtRecallPushFilter.Event event : result.events) {
+                    try {
+                        RecallBubbleBinding.markRecalled(event.chatType, event.peer, event.seq);
+                        onRecallSysMsgForNT(event.chatType, event.peer, event.operator, event.author, event.to,
+                                event.random, event.time, event.uid, event.seq, event.clientSeq);
+                    } catch (Exception | LinkageError e) {
+                        traceError(e);
+                    }
+                }
+            });
+            return true;
+        }
         Class<?> kPushExtraInfo = null;
         final Field transInfoMapField;
         if (onMsfPushMethod.getParameterCount() == 3) {
@@ -758,7 +801,7 @@ public class RevokeMsgHook extends CommonConfigFunctionHook {
                         }
                     } else {
                         // we don't have the original message
-                        if (selfUid.equals(recallOpUid) && (msgObject.getMsgType() == 5 && msgObject.getSubMsgType() == 4)) {
+                        if (msgObject != null && selfUid.equals(recallOpUid) && (msgObject.getMsgType() == 5 && msgObject.getSubMsgType() == 4)) {
                             // the message is recalled by self, and the gray tip is already there
                             // we don't need to do anything here, otherwise we will have duplicated gray tip.
                             // Control Flow Termination.

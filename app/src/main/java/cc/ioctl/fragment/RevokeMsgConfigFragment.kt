@@ -23,6 +23,11 @@
 package cc.ioctl.fragment
 
 import android.os.Bundle
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
+import io.github.qauxv.dsl.item.TextListItem
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -70,7 +75,42 @@ class RevokeMsgConfigFragment : BaseHierarchyFragment() {
                 summary = null,
                 switchAgent = createSwitchAgent(RevokeMsgHook.INSTANCE, "isKeepSelfMsgEnabled")
             )*/
-        )
+        ) + if (RevokeMsgHook.usesJavaRecall()) arrayOf<DslTMsgListItemInflatable>(
+            TextListItem("被撤回气泡不透明度", summary = "默认 50%；100% 为原样，修改后重新进入聊天查看",
+                onClick = { showBubbleOpacityDialog() })
+        ) else emptyArray()
+    }
+
+    private fun showBubbleOpacityDialog() {
+        val context = requireContext()
+        val hook = RevokeMsgHook.INSTANCE
+        val padding = (24 * context.resources.displayMetrics.density).toInt()
+        val content = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padding, padding / 2, padding, 0)
+        }
+        val label = TextView(context)
+        val bar = SeekBar(context).apply {
+            max = 100
+            progress = hook.bubbleOpacityPercent
+        }
+        label.text = "${bar.progress}%"
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, value: Int, fromUser: Boolean) {
+                label.text = "$value%"
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+        })
+        content.addView(label)
+        content.addView(bar)
+        AlertDialog.Builder(context)
+            .setTitle("被撤回气泡不透明度")
+            .setView(content)
+            .setNeutralButton("恢复 50%") { _, _ -> hook.bubbleOpacityPercent = 50 }
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ -> hook.bubbleOpacityPercent = bar.progress }
+            .show()
     }
 
     private inline fun <reified T> createSwitchAgent(
