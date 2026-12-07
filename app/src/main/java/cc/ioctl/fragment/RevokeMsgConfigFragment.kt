@@ -75,7 +75,7 @@ class RevokeMsgConfigFragment : BaseHierarchyFragment() {
                 summary = null,
                 switchAgent = createSwitchAgent(RevokeMsgHook.INSTANCE, "isKeepSelfMsgEnabled")
             )*/
-        ) + if (RevokeMsgHook.usesJavaRecall()) arrayOf<DslTMsgListItemInflatable>(
+        ) + if (RevokeMsgHook.supportsRecallMask()) arrayOf<DslTMsgListItemInflatable>(
             TextListItem("撤回消息蒙版浓度", summary = "默认 50%；0% 不显示蒙版，修改后重新进入聊天查看",
                 onClick = { showBubbleOpacityDialog() })
         ) else emptyArray()

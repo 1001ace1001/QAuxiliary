@@ -17,9 +17,10 @@ package cc.ioctl.hook.msg;
 
 import android.content.Intent;
 import android.graphics.Color;
-import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.view.View;
+import android.view.ViewGroup;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import cc.hicore.QApp.QAppUtils;
@@ -47,7 +48,7 @@ import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import mqq.app.AppRuntime;
 
-/** Draws an anti-recall overlay over NT message rows without changing the message record. */
+/** Draws a frosted-style overlay over recalled NT and legacy message rows without changing the record. */
 public final class RecallBubbleBinding {
 
     private static final String ACTION_MARK = "io.github.qauxv.RECALL_MARK";
@@ -69,11 +70,15 @@ public final class RecallBubbleBinding {
     /** Installs the binding adapter in the NT UI process. The opacity supplier returns 0–100. */
     public static synchronized void install(@NonNull BaseFunctionHook owner, @NonNull IntSupplier opacityPercent)
             throws ReflectiveOperationException {
-        if (sInstance != null || !SyncUtils.isMainProcess() || !QAppUtils.isQQnt()) {
+        if (sInstance != null || !SyncUtils.isMainProcess()) {
             return;
         }
         RecallBubbleBinding adapter = new RecallBubbleBinding(owner, opacityPercent);
-        adapter.hookBubbleBinding();
+        if (RevokeMsgHook.usesJavaRecall() && QAppUtils.isQQnt()) {
+            adapter.hookBubbleBinding();
+        } else {
+            adapter.hookLegacyBinding();
+        }
         sInstance = adapter;
         SyncUtils.addBroadcastListener((context, intent) -> {
             if (!ACTION_MARK.equals(intent.getAction())) return false;
@@ -91,7 +96,15 @@ public final class RecallBubbleBinding {
      * Markers do not survive process restart.
      */
     public static boolean markRecalled(int chatType, @Nullable String peerUid, long msgSeq) {
-        MessageKey key = createKey(currentAccount(), chatType, peerUid, msgSeq);
+        return publish(createKey(currentAccount(), chatType, peerUid, msgSeq));
+    }
+
+    static void markLegacyRecalled(@Nullable Object record, int chatType, String peer, long seq) {
+        MessageKey key = legacyKey(record);
+        publish(key != null ? key : createKey(currentAccount(), LEGACY_CHAT_OFFSET + chatType, peer, seq));
+    }
+
+    private static boolean publish(@Nullable MessageKey key) {
         if (key == null) return false;
         if (!SyncUtils.isMainProcess()) {
             SyncUtils.sendGenericBroadcast(null, new Intent(ACTION_MARK).putExtra("account", key.account)
@@ -121,6 +134,51 @@ public final class RecallBubbleBinding {
         return true;
     }
 
+    private static final int LEGACY_CHAT_OFFSET = 100;
+
+    @Nullable
+    private static MessageKey legacyKey(Object record) {
+        if (record == null) return null;
+        int type = XposedHelpers.getIntField(record, "istroop");
+        int msgType = XposedHelpers.getIntField(record, "msgtype");
+        if ((type != 0 && type != 1) || msgType == -2030 || msgType == -2031) return null;
+        return createKey(currentAccount(), LEGACY_CHAT_OFFSET + type,
+                (String) XposedHelpers.getObjectField(record, "frienduin"),
+                XposedHelpers.getLongField(record, "shmsgseq"));
+    }
+
+    private void hookLegacyBinding() throws ReflectiveOperationException {
+        Class<?> holder = Initiator.loadClass("com.tencent.mobileqq.activity.aio.BaseBubbleBuilder");
+        Class<?> chatMessage = Initiator.loadClass("com.tencent.mobileqq.data.ChatMessage");
+        Method bind = findUniqueMethod(holder, method -> {
+            Class<?>[] args = method.getParameterTypes();
+            return Modifier.isPublic(method.getModifiers()) && !Modifier.isStatic(method.getModifiers())
+                    && method.getReturnType() == View.class && args.length == 6 && args[0] == int.class
+                    && args[1] == int.class && args[2] == chatMessage && args[3] == View.class
+                    && args[4] == ViewGroup.class;
+        });
+        HookUtils.hookAfterAlways(mOwner, bind, 49, param -> {
+            if (param.hasThrowable() || !(param.getResult() instanceof View)) return;
+            View row = (View) param.getResult();
+            clearRow(row);
+            if (isEnabled() && chatMessage.isInstance(param.args[2])) {
+                bindRow(row, legacyKey(param.args[2]));
+            }
+        });
+    }
+
+    private void clearRow(View row) {
+        BoundBubble previous = mBoundBubbles.remove(row);
+        if (previous != null) previous.removeMask(row);
+    }
+
+    private void bindRow(View row, @Nullable MessageKey key) {
+        if (key == null) return;
+        BoundBubble bubble = new BoundBubble(key);
+        mBoundBubbles.put(row, bubble);
+        applyMask(row, bubble);
+    }
+
     private void hookBubbleBinding() throws ReflectiveOperationException {
         // The fixed decorator list in BaseBubbleBuilderHook has no registration API. Use its NT binding surfaces.
         Class<?> holder = Initiator.loadClass("com.tencent.mobileqq.aio.msglist.holder.AIOBubbleMsgItemVB");
@@ -136,22 +194,19 @@ public final class RecallBubbleBinding {
                 });
         // Run on every bind, even after anti-recall is disabled, so recycled rows lose our overlay.
         HookUtils.hookAfterAlways(mOwner, bind, 49, param -> {
+            if (param.hasThrowable()) return;
             View view = (View) getView.invoke(param.thisObject);
-            if (view == null) {
-                return;
-            }
-            BoundBubble previous = mBoundBubbles.remove(view);
-            if (previous != null) {
-                previous.removeMask(view);
-            }
-            if (param.hasThrowable() || !isEnabled()) {
+            if (view == null) return;
+            clearRow(view);
+            if (!isEnabled()) {
                 return;
             }
             Object item = usesUiState ? param.args[0] : param.args[1];
             if (usesUiState && item != null) {
                 item = XposedHelpers.callMethod(item, "b"); // UI state's message item accessor, as in the decorator dispatcher.
             }
-            Object rawRecord = item == null ? null : getRecord.invoke(item);
+            if (!msgItem.isInstance(item)) return;
+            Object rawRecord = getRecord.invoke(item);
             if (!(rawRecord instanceof MsgRecord)) {
                 return;
             }
@@ -159,12 +214,7 @@ public final class RecallBubbleBinding {
             if (record.getMsgType() == MsgConstants.MSG_TYPE_GRAY_TIPS) {
                 return;
             }
-            MessageKey key = createKey(currentAccount(), record.getChatType(), record.getPeerUid(), record.getMsgSeq());
-            if (key != null) {
-                BoundBubble bubble = new BoundBubble(key);
-                mBoundBubbles.put(view, bubble);
-                applyMask(view, bubble);
-            }
+            bindRow(view, createKey(currentAccount(), record.getChatType(), record.getPeerUid(), record.getMsgSeq()));
         });
     }
 
@@ -202,7 +252,12 @@ public final class RecallBubbleBinding {
         int opacity = Math.max(0, Math.min(100, mOpacityPercent.getAsInt()));
         if (opacity > 0) {
             int alpha = Math.round(opacity * 255f / 100);
-            ColorDrawable mask = new ColorDrawable(Color.argb(alpha, 0, 0, 0));
+            float density = view.getResources().getDisplayMetrics().density;
+            GradientDrawable mask = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{
+                    Color.argb(alpha, 245, 248, 255), Color.argb(Math.round(alpha * 0.78f), 212, 220, 237)
+            });
+            mask.setCornerRadius(9 * density);
+            mask.setStroke(Math.max(1, Math.round(density)), Color.argb(alpha, 177, 186, 210));
             bubble.mask = mask;
             mask.setBounds(0, 0, view.getWidth(), view.getHeight());
             view.getOverlay().add(mask);
@@ -251,7 +306,8 @@ public final class RecallBubbleBinding {
     @Nullable
     private static MessageKey createKey(@Nullable String account, int chatType, @Nullable String peer, long seq) {
         if (account == null || account.isEmpty() || account.equals("0") || peer == null || peer.isEmpty() || seq <= 0
-                || (chatType != ChatTypeConstants.C2C && chatType != ChatTypeConstants.GROUP)) {
+                || (chatType != ChatTypeConstants.C2C && chatType != ChatTypeConstants.GROUP
+                && chatType != LEGACY_CHAT_OFFSET && chatType != LEGACY_CHAT_OFFSET + 1)) {
             return null;
         }
         return new MessageKey(account, chatType, peer, seq);
@@ -259,7 +315,7 @@ public final class RecallBubbleBinding {
 
     private static final class BoundBubble {
         final MessageKey key;
-        ColorDrawable mask;
+        GradientDrawable mask;
         View.OnLayoutChangeListener layout;
 
         BoundBubble(MessageKey key) {

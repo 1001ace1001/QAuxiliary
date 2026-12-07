@@ -136,6 +136,15 @@ public class RevokeMsgHook extends CommonConfigFunctionHook {
         return HostInfo.isQQ() && (version == QQVersion.QQ_9_1_55 || version == QQVersion.QQ_9_2_25);
     }
 
+    private static boolean usesLegacyRecallMask() {
+        long version = HostInfo.getLongVersionCode();
+        return HostInfo.isQQ() && (version == QQVersion.QQ_8_8_50 || version == 3898L); // QQ 8.9.50
+    }
+
+    public static boolean supportsRecallMask() {
+        return usesJavaRecall() || usesLegacyRecallMask();
+    }
+
     private static final byte[] EMPTY_BYTE_ARRAY = new byte[0];
 
     private RevokeMsgHook() {
@@ -218,16 +227,16 @@ public class RevokeMsgHook extends CommonConfigFunctionHook {
     @Override
     public boolean initOnce() throws Exception {
         boolean isSuccess = true;
+        if (supportsRecallMask() && SyncUtils.isMainProcess()) {
+            try {
+                RecallBubbleBinding.install(this, this::getBubbleOpacityPercent);
+            } catch (Exception | LinkageError e) {
+                traceError(e);
+            }
+        }
         if (QAppUtils.isQQnt()) {
             boolean javaRecall = usesJavaRecall();
             boolean p1 = javaRecall || nativeInitNtKernelRecallMsgHookV1p2();
-            if (javaRecall && SyncUtils.isMainProcess()) {
-                try {
-                    RecallBubbleBinding.install(this, this::getBubbleOpacityPercent);
-                } catch (Exception | LinkageError e) {
-                    traceError(e);
-                }
-            }
             boolean p2 = initNtRecallMsgHookV2();
             isSuccess = p1 && p2;
         }
@@ -293,6 +302,10 @@ public class RevokeMsgHook extends CommonConfigFunctionHook {
                 for (NtRecallPushFilter.Event event : result.events) {
                     try {
                         RecallBubbleBinding.markRecalled(event.chatType, event.peer, event.seq);
+                    } catch (Exception | LinkageError e) {
+                        traceError(e);
+                    }
+                    try {
                         onRecallSysMsgForNT(event.chatType, event.peer, event.operator, event.author, event.to,
                                 event.random, event.time, event.uid, event.seq, event.clientSeq);
                     } catch (Exception | LinkageError e) {
@@ -559,7 +572,13 @@ public class RevokeMsgHook extends CommonConfigFunctionHook {
         }
 
         Object msgObject = getMessageLegacy(aioSessionUin, istroop, shmsgseq, info.msgUid);
-        // long id = getMessageUid(msgObject);
+        if (usesLegacyRecallMask()) {
+            try {
+                RecallBubbleBinding.markLegacyRecalled(msgObject, istroop, aioSessionUin, shmsgseq);
+            } catch (Exception | LinkageError e) {
+                traceError(e);
+            }
+        }
         long newMsgUid;
         if (info.msgUid != 0) {
             newMsgUid = info.msgUid + new Random().nextInt();
