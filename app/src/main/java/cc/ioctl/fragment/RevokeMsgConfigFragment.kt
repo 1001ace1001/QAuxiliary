@@ -48,7 +48,7 @@ class RevokeMsgConfigFragment : BaseHierarchyFragment() {
     }
 
     override val hierarchy: Array<DslTMsgListItemInflatable> by lazy {
-        arrayOf(
+        arrayOf<DslTMsgListItemInflatable>(
             TextSwitchItem(
                 "总开关",
                 summary = "关闭后将不会拦截撤回消息",
