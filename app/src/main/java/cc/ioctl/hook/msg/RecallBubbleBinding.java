@@ -15,6 +15,9 @@
 
 package cc.ioctl.hook.msg;
 
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.view.View;
 import androidx.annotation.NonNull;
@@ -44,9 +47,10 @@ import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import mqq.app.AppRuntime;
 
-/** Applies anti-recall opacity to NT chat bubbles without changing the message record. */
+/** Draws an anti-recall overlay over NT message rows without changing the message record. */
 public final class RecallBubbleBinding {
 
+    private static final String ACTION_MARK = "io.github.qauxv.RECALL_MARK";
     private static final int MAX_MARKERS = 2048;
     // Recall callbacks may run off the UI thread. This bounded set is process-local.
     private static final Set<MessageKey> RECALLED = new LinkedHashSet<>();
@@ -71,17 +75,33 @@ public final class RecallBubbleBinding {
         RecallBubbleBinding adapter = new RecallBubbleBinding(owner, opacityPercent);
         adapter.hookBubbleBinding();
         sInstance = adapter;
+        SyncUtils.addBroadcastListener((context, intent) -> {
+            if (!ACTION_MARK.equals(intent.getAction())) return false;
+            String account = currentAccount();
+            if (account != null && account.equals(intent.getStringExtra("account"))) {
+                remember(createKey(account, intent.getIntExtra("type", 0),
+                        intent.getStringExtra("peer"), intent.getLongExtra("seq", 0)));
+            }
+            return true;
+        });
     }
 
     /**
-     * Marks a blocked NT recall in the main process. Use the conversation UID for C2C or the decimal group code for groups.
-     * Returns true only if a valid new marker was inserted. Markers do not survive process restart.
+     * Marks a blocked NT recall, forwarding MSF events to the main process. Use the conversation UID for C2C or the decimal group code for groups.
+     * Markers do not survive process restart.
      */
     public static boolean markRecalled(int chatType, @Nullable String peerUid, long msgSeq) {
-        if (!SyncUtils.isMainProcess()) {
-            return false;
-        }
         MessageKey key = createKey(currentAccount(), chatType, peerUid, msgSeq);
+        if (key == null) return false;
+        if (!SyncUtils.isMainProcess()) {
+            SyncUtils.sendGenericBroadcast(null, new Intent(ACTION_MARK).putExtra("account", key.account)
+                    .putExtra("type", key.chatType).putExtra("peer", key.peer).putExtra("seq", key.seq));
+            return true;
+        }
+        return remember(key);
+    }
+
+    private static boolean remember(MessageKey key) {
         if (key == null) {
             return false;
         }
@@ -114,7 +134,7 @@ public final class RecallBubbleBinding {
                     return method.getReturnType() == void.class && args.length == 4 && args[0] == int.class
                             && args[1] == msgItem.getSuperclass() && args[2] == List.class && args[3] == Bundle.class;
                 });
-        // Run on every bind, even after anti-recall is disabled, so recycled views lose our previous alpha.
+        // Run on every bind, even after anti-recall is disabled, so recycled rows lose our overlay.
         HookUtils.hookAfterAlways(mOwner, bind, 49, param -> {
             View view = (View) getView.invoke(param.thisObject);
             if (view == null) {
@@ -122,7 +142,7 @@ public final class RecallBubbleBinding {
             }
             BoundBubble previous = mBoundBubbles.remove(view);
             if (previous != null) {
-                previous.restoreAlpha(view);
+                previous.removeMask(view);
             }
             if (param.hasThrowable() || !isEnabled()) {
                 return;
@@ -143,7 +163,7 @@ public final class RecallBubbleBinding {
             if (key != null) {
                 BoundBubble bubble = new BoundBubble(key);
                 mBoundBubbles.put(view, bubble);
-                applyOpacity(view, bubble);
+                applyMask(view, bubble);
             }
         });
     }
@@ -161,7 +181,7 @@ public final class RecallBubbleBinding {
                 View view = entry.getKey();
                 BoundBubble bubble = entry.getValue();
                 if (view != null && key.equals(bubble.key)) {
-                    applyOpacity(view, bubble);
+                    applyMask(view, bubble);
                 }
             }
         } catch (Exception | LinkageError e) {
@@ -169,8 +189,8 @@ public final class RecallBubbleBinding {
         }
     }
 
-    private void applyOpacity(View view, BoundBubble bubble) {
-        bubble.restoreAlpha(view);
+    private void applyMask(View view, BoundBubble bubble) {
+        bubble.removeMask(view);
         synchronized (RECALLED) {
             if (!RECALLED.contains(bubble.key)) {
                 return;
@@ -180,11 +200,15 @@ public final class RecallBubbleBinding {
             return;
         }
         int opacity = Math.max(0, Math.min(100, mOpacityPercent.getAsInt()));
-        if (opacity < 100) {
-            bubble.originalAlpha = view.getAlpha();
-            bubble.appliedAlpha = bubble.originalAlpha * (opacity / 100f);
-            view.setAlpha(bubble.appliedAlpha);
-            bubble.dimmed = true;
+        if (opacity > 0) {
+            int alpha = Math.round(opacity * 255f / 100);
+            ColorDrawable mask = new ColorDrawable(Color.argb(alpha, 0, 0, 0));
+            bubble.mask = mask;
+            mask.setBounds(0, 0, view.getWidth(), view.getHeight());
+            view.getOverlay().add(mask);
+            bubble.layout = (v, left, top, right, bottom, ol, ot, or, ob) ->
+                    mask.setBounds(0, 0, right - left, bottom - top);
+            view.addOnLayoutChangeListener(bubble.layout);
         }
     }
 
@@ -197,8 +221,8 @@ public final class RecallBubbleBinding {
         } catch (NoSuchMethodException ignored) {
             // Older versions obfuscate the accessor name.
         }
-        return findUniqueMethod(holder, method -> method.getModifiers() == Modifier.PUBLIC
-                && method.getReturnType() == View.class && method.getParameterCount() == 0);
+        return findUniqueMethod(holder, method -> Modifier.isPublic(method.getModifiers()) && !Modifier.isStatic(method.getModifiers())
+                && method.getReturnType() == View.class && method.getParameterCount() == 0 && !method.isBridge());
     }
 
     private static Method findUniqueMethod(Class<?> type, Predicate<Method> predicate) throws NoSuchMethodException {
@@ -235,20 +259,20 @@ public final class RecallBubbleBinding {
 
     private static final class BoundBubble {
         final MessageKey key;
-        boolean dimmed;
-        float originalAlpha;
-        float appliedAlpha;
+        ColorDrawable mask;
+        View.OnLayoutChangeListener layout;
 
         BoundBubble(MessageKey key) {
             this.key = key;
         }
 
-        void restoreAlpha(View view) {
-            // If the host changed alpha at bind time, keep what it set rather than overwriting it.
-            if (dimmed && view.getAlpha() == appliedAlpha) {
-                view.setAlpha(originalAlpha);
+        void removeMask(View view) {
+            if (mask != null) {
+                view.removeOnLayoutChangeListener(layout);
+                view.getOverlay().remove(mask);
+                layout = null;
+                mask = null;
             }
-            dimmed = false;
         }
     }
 

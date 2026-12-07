@@ -76,7 +76,7 @@ class RevokeMsgConfigFragment : BaseHierarchyFragment() {
                 switchAgent = createSwitchAgent(RevokeMsgHook.INSTANCE, "isKeepSelfMsgEnabled")
             )*/
         ) + if (RevokeMsgHook.usesJavaRecall()) arrayOf<DslTMsgListItemInflatable>(
-            TextListItem("被撤回气泡不透明度", summary = "默认 50%；100% 为原样，修改后重新进入聊天查看",
+            TextListItem("撤回消息蒙版浓度", summary = "默认 50%；0% 不显示蒙版，修改后重新进入聊天查看",
                 onClick = { showBubbleOpacityDialog() })
         ) else emptyArray()
     }
@@ -105,7 +105,7 @@ class RevokeMsgConfigFragment : BaseHierarchyFragment() {
         content.addView(label)
         content.addView(bar)
         AlertDialog.Builder(context)
-            .setTitle("被撤回气泡不透明度")
+            .setTitle("撤回消息蒙版浓度")
             .setView(content)
             .setNeutralButton("恢复 50%") { _, _ -> hook.bubbleOpacityPercent = 50 }
             .setNegativeButton(android.R.string.cancel, null)
